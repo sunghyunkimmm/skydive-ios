@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: build-my-skydive
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: xcode-27
@@ -37,7 +41,7 @@ jobs:
           cat > "$RUNNER_TEMP/free.py" <<'FREE_PATCH_EOF'
           #!/usr/bin/env python3
           """Let a free Apple ID sign the app: drop the built-in VPN extension.
-          LocalDevVPN (App Store) provides the same local route instead."""
+          The WireGuard app provides the same local route instead."""
           import pathlib, sys
           root = pathlib.Path(sys.argv[1])
 
@@ -66,7 +70,7 @@ jobs:
           swap("Examples/CellUseDemo/GlideReconnect.swift", [
               ('        do { try await localConnection.connect(displayName:"Skydive") }\n'
                "        catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }\n",
-               "        // LocalDevVPN must already be connected.\n"),
+               "        // The WireGuard tunnel must already be on.\n"),
           ])
           swap("Examples/CellUseDemo/PhoneSetup.swift", [
               ('            do { try await model.localConnection.connect(displayName:"Skydive") }\n'
@@ -74,11 +78,11 @@ jobs:
                '                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }\n'
                "                return\n"
                "            }\n",
-               "            // LocalDevVPN must already be connected.\n"),
+               "            // The WireGuard tunnel must already be on.\n"),
               ("else if model.localConnection.status == .connected && model.initialized && !model.hasSession {",
                "else if model.initialized && !model.hasSession {"),
               ('item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")',
-               'item("shield","LocalDevVPN","Open LocalDevVPN and tap Connect before you continue. Keep it connected while using Skydive.")'),
+               'item("shield","WireGuard","Turn on SkydiveLocal in the WireGuard app before you continue. Keep it on while using Skydive.")'),
           ])
           print("free account patch complete")
           FREE_PATCH_EOF
@@ -307,11 +311,293 @@ jobs:
           print("finance guard patch complete")
           GUARD_PATCH_EOF
 
-      - name: Apply both patches
+      - name: Write the WireGuard patch
+        run: |
+          cat > "$RUNNER_TEMP/loop.py" <<'LOOP_PATCH_EOF'
+          #!/usr/bin/env python3
+          """Answer the WireGuard app's local tunnel inside Skydive (replaces LocalDevVPN)."""
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          CODE = r"""
+          // MARK: - WireGuard loopback responder (local addition, not part of upstream)
+          //
+          // The App Store WireGuard app sends packets for 10.7.0.1 to 127.0.0.1:51820.
+          // This answers as the tunnel's other end and hands each packet straight back
+          // with its addresses swapped, so the device reaches its own services. It only
+          // listens on 127.0.0.1: nothing here leaves the device.
+
+          import CryptoKit
+          import Foundation
+
+          nonisolated struct Blake2s {
+              private static let iv: [UInt32] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+              private static let sigma: [[Int]] = [
+                  [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15], [14,10,4,8,9,15,13,6,1,12,0,2,11,7,5,3],
+                  [11,8,12,0,5,2,15,13,10,14,3,6,7,1,9,4], [7,9,3,1,13,12,11,14,2,6,5,10,4,0,15,8],
+                  [9,0,5,7,2,4,10,15,14,1,11,12,6,8,3,13], [2,12,6,10,0,11,8,3,4,13,7,5,15,14,1,9],
+                  [12,5,1,15,14,13,4,10,0,7,6,3,9,2,8,11], [13,11,7,14,12,1,3,9,5,0,15,4,8,6,2,10],
+                  [6,15,14,9,11,3,0,8,12,2,13,7,1,4,10,5], [10,2,8,4,7,6,1,5,15,11,9,14,3,12,13,0]]
+
+              static func hash(_ input: [UInt8], key: [UInt8] = [], length: Int = 32) -> [UInt8] {
+                  var h = iv
+                  h[0] ^= 0x01010000 ^ (UInt32(key.count) << 8) ^ UInt32(length)
+                  var data = input
+                  if !key.isEmpty { data = key + [UInt8](repeating: 0, count: 64 - key.count) + input }
+                  let blocks = max(1, (data.count + 63) / 64)
+                  for index in 0..<blocks {
+                      let start = index * 64, end = min(start + 64, data.count)
+                      var block = Array(data[start..<end])
+                      block += [UInt8](repeating: 0, count: 64 - block.count)
+                      var m = [UInt32](repeating: 0, count: 16)
+                      for i in 0..<16 {
+                          var w = UInt32(block[i*4])
+                          w |= UInt32(block[i*4+1]) << 8
+                          w |= UInt32(block[i*4+2]) << 16
+                          w |= UInt32(block[i*4+3]) << 24
+                          m[i] = w
+                      }
+                      var v = h + iv
+                      v[12] ^= UInt32(truncatingIfNeeded: end)
+                      v[13] ^= UInt32(truncatingIfNeeded: end >> 32)
+                      if index == blocks - 1 { v[14] = ~v[14] }
+                      func rotate(_ x: UInt32, _ n: UInt32) -> UInt32 { (x >> n) | (x << (32 - n)) }
+                      func mix(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: UInt32, _ y: UInt32) {
+                          v[a] = v[a] &+ v[b] &+ x; v[d] = rotate(v[d] ^ v[a], 16)
+                          v[c] = v[c] &+ v[d];      v[b] = rotate(v[b] ^ v[c], 12)
+                          v[a] = v[a] &+ v[b] &+ y; v[d] = rotate(v[d] ^ v[a], 8)
+                          v[c] = v[c] &+ v[d];      v[b] = rotate(v[b] ^ v[c], 7)
+                      }
+                      for s in sigma {
+                          mix(0,4,8,12,m[s[0]],m[s[1]]);   mix(1,5,9,13,m[s[2]],m[s[3]])
+                          mix(2,6,10,14,m[s[4]],m[s[5]]);  mix(3,7,11,15,m[s[6]],m[s[7]])
+                          mix(0,5,10,15,m[s[8]],m[s[9]]);  mix(1,6,11,12,m[s[10]],m[s[11]])
+                          mix(2,7,8,13,m[s[12]],m[s[13]]); mix(3,4,9,14,m[s[14]],m[s[15]])
+                      }
+                      for i in 0..<8 { h[i] ^= v[i] ^ v[i+8] }
+                  }
+                  var out: [UInt8] = []
+                  for w in h {
+                      out.append(UInt8(truncatingIfNeeded: w))
+                      out.append(UInt8(truncatingIfNeeded: w >> 8))
+                      out.append(UInt8(truncatingIfNeeded: w >> 16))
+                      out.append(UInt8(truncatingIfNeeded: w >> 24))
+                  }
+                  return Array(out.prefix(length))
+              }
+
+              static func hmac(_ key: [UInt8], _ input: [UInt8]) -> [UInt8] {
+                  // Every key here is 32 bytes, so the long-key case is not needed.
+                  let k: [UInt8] = key + [UInt8](repeating: 0, count: 64 - key.count)
+                  let inner: [UInt8] = k.map { $0 ^ 0x36 }
+                  let outer: [UInt8] = k.map { $0 ^ 0x5c }
+                  return hash(outer + hash(inner + input))
+              }
+
+              static func kdf(_ key: [UInt8], _ input: [UInt8], _ count: Int) -> [[UInt8]] {
+                  let secret = hmac(key, input)
+                  var out: [[UInt8]] = []
+                  for i in 1...count { out.append(hmac(secret, (out.last ?? []) + [UInt8(i)])) }
+                  return out
+              }
+          }
+
+          /// Answers one WireGuard peer. Used from a single thread.
+          nonisolated final class WireGuardResponder {
+              nonisolated private struct Session { let index: UInt32; let peer: UInt32; let receive: SymmetricKey; let send: SymmetricKey; var counter: UInt64 }
+              private let key: Curve25519.KeyAgreement.PrivateKey
+              private let publicKey: [UInt8]
+              private let peerKey: [UInt8]
+              private var sessions: [Session] = []
+
+              init?(privateKey: String, peerPublicKey: String) {
+                  guard let raw = Data(base64Encoded: privateKey), let peer = Data(base64Encoded: peerPublicKey), peer.count == 32,
+                        let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) else { return nil }
+                  self.key = key
+                  publicKey = Array(key.publicKey.rawRepresentation)
+                  peerKey = Array(peer)
+              }
+
+              private static func nonce(_ counter: UInt64) throws -> ChaChaPoly.Nonce {
+                  var data: [UInt8] = [0,0,0,0]
+                  data += bytes(UInt32(truncatingIfNeeded: counter))
+                  data += bytes(UInt32(truncatingIfNeeded: counter >> 32))
+                  return try ChaChaPoly.Nonce(data: data)
+              }
+              private static func seal(_ key: SymmetricKey, _ counter: UInt64, _ text: [UInt8], _ aad: [UInt8]) throws -> [UInt8] {
+                  let box = try ChaChaPoly.seal(text, using: key, nonce: nonce(counter), authenticating: aad)
+                  return Array(box.ciphertext) + Array(box.tag)
+              }
+              private static func open(_ key: SymmetricKey, _ counter: UInt64, _ text: ArraySlice<UInt8>, _ aad: [UInt8]) throws -> [UInt8] {
+                  let box = try ChaChaPoly.SealedBox(nonce: nonce(counter), ciphertext: text.dropLast(16), tag: text.suffix(16))
+                  return Array(try ChaChaPoly.open(box, using: key, authenticating: aad))
+              }
+              private static func shared(_ key: Curve25519.KeyAgreement.PrivateKey, _ peer: [UInt8]) throws -> [UInt8] {
+                  let secret = try key.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: peer))
+                  return secret.withUnsafeBytes { Array($0) }
+              }
+              private static func word(_ m: [UInt8], _ at: Int) -> UInt32 {
+                  var w = UInt32(m[at])
+                  w |= UInt32(m[at+1]) << 8
+                  w |= UInt32(m[at+2]) << 16
+                  w |= UInt32(m[at+3]) << 24
+                  return w
+              }
+              private static func bytes(_ w: UInt32) -> [UInt8] {
+                  [UInt8(truncatingIfNeeded: w), UInt8(truncatingIfNeeded: w >> 8),
+                   UInt8(truncatingIfNeeded: w >> 16), UInt8(truncatingIfNeeded: w >> 24)]
+              }
+
+              /// Returns the datagram to send back, if any.
+              func answer(_ message: [UInt8]) -> [UInt8]? {
+                  guard message.count >= 32, message[1] == 0, message[2] == 0, message[3] == 0 else { return nil }
+                  switch message[0] {
+                  case 1: return try? handshake(message)
+                  case 4: return try? transport(message)
+                  default: return nil
+                  }
+              }
+
+              private func handshake(_ m: [UInt8]) throws -> [UInt8]? {
+                  guard m.count == 148 else { return nil }
+                  let macKey = Blake2s.hash(Array("mac1----".utf8) + publicKey)
+                  guard Blake2s.hash(Array(m[0..<116]), key: macKey, length: 16) == Array(m[116..<132]) else { return nil }
+                  var c = Blake2s.hash(Array("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".utf8))
+                  var h = Blake2s.hash(Blake2s.hash(c + Array("WireGuard v1 zx2c4 Jason@zx2c4.com".utf8)) + publicKey)
+                  let theirs = Array(m[8..<40])
+                  c = Blake2s.kdf(c, theirs, 1)[0]
+                  h = Blake2s.hash(h + theirs)
+                  var k = Blake2s.kdf(c, try Self.shared(key, theirs), 2)
+                  c = k[0]
+                  let identity = try Self.open(SymmetricKey(data: k[1]), 0, m[40..<88], h)
+                  guard identity == peerKey else { return nil }
+                  h = Blake2s.hash(h + m[40..<88])
+                  k = Blake2s.kdf(c, try Self.shared(key, peerKey), 2)
+                  c = k[0]
+                  _ = try Self.open(SymmetricKey(data: k[1]), 0, m[88..<116], h)
+                  h = Blake2s.hash(h + m[88..<116])
+
+                  let mine = Curve25519.KeyAgreement.PrivateKey()
+                  let ephemeral = Array(mine.publicKey.rawRepresentation)
+                  c = Blake2s.kdf(c, ephemeral, 1)[0]
+                  h = Blake2s.hash(h + ephemeral)
+                  c = Blake2s.kdf(c, try Self.shared(mine, theirs), 1)[0]
+                  c = Blake2s.kdf(c, try Self.shared(mine, peerKey), 1)[0]
+                  k = Blake2s.kdf(c, [UInt8](repeating: 0, count: 32), 3)
+                  c = k[0]
+                  h = Blake2s.hash(h + k[1])
+                  let empty = try Self.seal(SymmetricKey(data: k[2]), 0, [], h)
+                  let index = UInt32.random(in: 1...UInt32.max), peer = Self.word(m, 4)
+                  var reply: [UInt8] = [2,0,0,0]
+                  reply += Self.bytes(index)
+                  reply += Self.bytes(peer)
+                  reply += ephemeral
+                  reply += empty
+                  reply += Blake2s.hash(reply, key: Blake2s.hash(Array("mac1----".utf8) + peerKey), length: 16)
+                  reply += [UInt8](repeating: 0, count: 16)
+                  let keys = Blake2s.kdf(c, [], 2)
+                  sessions.append(Session(index: index, peer: peer, receive: SymmetricKey(data: keys[0]), send: SymmetricKey(data: keys[1]), counter: 0))
+                  if sessions.count > 4 { sessions.removeFirst() }
+                  return reply
+              }
+
+              private func transport(_ m: [UInt8]) throws -> [UInt8]? {
+                  let index = Self.word(m, 4)
+                  guard let at = sessions.firstIndex(where: { $0.index == index }) else { return nil }
+                  let counter = UInt64(Self.word(m, 8)) | UInt64(Self.word(m, 12)) << 32
+                  var packet = try Self.open(sessions[at].receive, counter, m[16...], [])
+                  // IPv4 to 10.7.0.1 only. Swapping addresses keeps every checksum valid.
+                  guard packet.count >= 20, packet[0] >> 4 == 4, packet[16] == 10, packet[17] == 7, packet[18] == 0, packet[19] == 1 else { return nil }
+                  let length = Int(packet[2]) << 8 | Int(packet[3])
+                  guard length >= 20, length <= packet.count else { return nil }
+                  for i in 0..<4 { packet.swapAt(12 + i, 16 + i) }
+                  let n = sessions[at].counter
+                  sessions[at].counter += 1
+                  var reply: [UInt8] = [4,0,0,0]
+                  reply += Self.bytes(sessions[at].peer)
+                  reply += Self.bytes(UInt32(truncatingIfNeeded: n))
+                  reply += Self.bytes(UInt32(truncatingIfNeeded: n >> 32))
+                  reply += try Self.seal(sessions[at].send, n, packet, [])
+                  return reply
+              }
+          }
+
+          nonisolated enum LoopbackServer {
+              static func start(privateKey: String, peerPublicKey: String, port: UInt16 = 51820) {
+                  let thread = Thread {
+                      while true {
+                          serve(privateKey, peerPublicKey, port)
+                          // iOS can reclaim the socket while the app is suspended, or
+                          // another app can hold the port. Try again shortly.
+                          Thread.sleep(forTimeInterval: 0.5)
+                      }
+                  }
+                  thread.name = "wireguard-loopback"
+                  thread.qualityOfService = .userInitiated
+                  thread.start()
+              }
+
+              private static func serve(_ privateKey: String, _ peerPublicKey: String, _ port: UInt16) {
+                  guard let responder = WireGuardResponder(privateKey: privateKey, peerPublicKey: peerPublicKey) else { return }
+                  #if canImport(Darwin)
+                  let fd = socket(AF_INET, SOCK_DGRAM, 0)
+                  #else
+                  let fd = socket(AF_INET, Int32(SOCK_DGRAM.rawValue), 0)
+                  #endif
+                  guard fd >= 0 else { return }
+                  defer { close(fd) }
+                  var size: Int32 = 2 << 20
+                  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+                  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+                  var address = sockaddr_in()
+                  #if canImport(Darwin)
+                  address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                  #endif
+                  address.sin_family = sa_family_t(AF_INET)
+                  address.sin_port = port.bigEndian
+                  address.sin_addr.s_addr = UInt32(0x7f000001).bigEndian
+                  let bound = withUnsafePointer(to: &address) {
+                      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+                  }
+                  guard bound == 0 else { return }
+                  let capacity = 65536
+                  var buffer = [UInt8](repeating: 0, count: capacity)
+                  while true {
+                      var from = sockaddr_in()
+                      var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+                      let count = withUnsafeMutablePointer(to: &from) { pointer in
+                          pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(fd, &buffer, capacity, 0, $0, &length) }
+                      }
+                      if count < 0 {
+                          if errno == EINTR { continue }
+                          return
+                      }
+                      guard count > 0, let reply = responder.answer(Array(buffer[0..<count])) else { continue }
+                      _ = withUnsafePointer(to: &from) { pointer in
+                          pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(fd, reply, reply.count, 0, $0, length) }
+                      }
+                  }
+              }
+          }
+          """
+          p = root / "Examples/CellUseDemo/PhoneProbeApp.swift"
+          s = p.read_text(encoding="utf-8")
+          old = "        SessionActivity.clearPreviousSessions()\n"
+          if s.count(old) != 1:
+              raise SystemExit("PhoneProbeApp.swift: app start not found")
+          start = ('        LoopbackServer.start(privateKey: "1XvVKWJL9kpKSA7H/ifvr4ZjNEv9trYx0Bg+3fe8pbU=",\n'
+                   '                             peerPublicKey: "N6UQWqFtCTUVX327fuHjXTblDxT87E203uBzUezybBY=")\n')
+          s = s.replace(old, start + old)
+          p.write_text(s.rstrip("\n") + "\n" + CODE, encoding="utf-8")
+          print("loopback patch complete")
+          LOOP_PATCH_EOF
+
+      - name: Apply all patches
         run: |
           owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           echo "BUNDLE_ID=com.$owner.skydiveguard" >> "$GITHUB_ENV"
           python3 "$RUNNER_TEMP/free.py" app
+          python3 "$RUNNER_TEMP/loop.py" app
           python3 "$RUNNER_TEMP/guard.py" app "com.$owner.skydiveguard"
           git -C app diff --stat
 
