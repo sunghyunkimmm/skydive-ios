@@ -1,0 +1,51 @@
+# Asks for a Mac again when "Build my Skydive" was cancelled without getting one.
+# Stops at the first success, at a real build error, or after 16 tries.
+name: Retry my Skydive
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/retry-my-skydive.yml"]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: retry-my-skydive
+  cancel-in-progress: true
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Keep asking until the build gets a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PAUSE: 60
+        run: |
+          run=$(gh api "repos/$REPO/actions/workflows/build-my-skydive.yml/runs?branch=main&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -z "$run" ]; then echo "::error::No build found"; exit 1; fi
+          echo "Watching build $run"
+          tries=0
+          while true; do
+            state=$(gh api "repos/$REPO/actions/runs/$run" --jq '.status + " " + (.conclusion // "")' || echo "unknown")
+            case "$state" in
+              "completed success") echo "Build finished. Download Skydive-guard from it."; exit 0 ;;
+              completed*)
+                # A job that never got a Mac has no steps.
+                steps=$(gh api "repos/$REPO/actions/runs/$run/jobs" --jq '[.jobs[] | (.steps // []) | length] | add // 0')
+                if [ "$steps" -gt 0 ]; then
+                  echo "::error::The build started but failed. Open Build my Skydive and look at the red step."
+                  exit 1
+                fi
+                tries=$((tries + 1))
+                if [ "$tries" -gt 16 ]; then echo "::error::No Mac after 16 tries"; exit 1; fi
+                echo "No Mac was available. Asking again ($tries)"
+                gh api -X POST "repos/$REPO/actions/runs/$run/rerun" >/dev/null
+                ;;
+            esac
+            sleep "$PAUSE"
+          done
